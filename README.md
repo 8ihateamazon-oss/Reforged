@@ -1,6 +1,8 @@
 # Reforged Enhancements
 
-Reforged is a Da Hood script for Potassium. This build includes the original UE theme presets, Silent Aim with shared Targeting controls, and separate FOV displays.
+Reforged is a Da Hood script for Potassium. This build includes the original UE theme presets, Silent Aim with shared Targeting controls, a colourable Sticky Aim tracer, and hybrid Manipulation.
+
+Enable Manipulation under Main → Exploits while using Silent Aim or Sticky Aim. It defaults off. For a feature with a Toggle keybind, enable its master switch and press the key to start. Further key presses pause and resume it while the master stays checked.
 
 Run this permanent loader to retrieve the published script.
 
