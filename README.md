@@ -2,7 +2,9 @@
 
 Reforged is a Da Hood script for Potassium. This build includes the original UE theme presets, Silent Aim with shared Targeting controls, a colourable Sticky Aim tracer, hybrid Manipulation, and Magic Bullet.
 
-Global Hit Check is built in for supported native gunfire, including manual shooting and Silent Aim. It holds predicted misses and uncertain attempts before sending them. One predicted pellet hit permits the whole shotgun shell. Held attempts display the current skin's beam or the enabled Custom Bullet Tracers, with normal spread or Magic Bullet's zero spread.
+Global Hit Check is built in for supported native gunfire, including manual shooting and Silent Aim. Ordinary predicted misses and uncertain attempts are held. One predicted pellet hit permits the whole shotgun shell. Fake Bullets use full native shooting effects and sound, with Custom Bullet Tracers taking priority over skin beams and normal or Magic Bullet spread.
+
+Prefire operates automatically with effective Silent Aim or Sticky Aim and the currently equipped gun. It uses closing speed over 60 ms, capped at 40 studs, to start real attempts shortly before range. Shotguns and weapons carrying SecurityTolerance are excluded from the early allowance. Each gun retains its range and cooldown. Early requests can be refused or accepted and consume ammunition. Disable the targeting system to stop automatic firing.
 
 Hit Check predicts from current client state. An allowed shot can still miss after the server processes it. Unsupported native layouts are held and reported. Exact Fake Bullets require available muzzle and spread data. Existing tracer-disable and zero-lifetime settings control visibility.
 
