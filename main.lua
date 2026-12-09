@@ -6535,17 +6535,27 @@ function HitCheck.bind(scope, runtime, handler, deps)
         return originalAim(origin, ...)
     end
     local function ready(character, ...)
-        local allowed = originalCan(character, ...)
-        if not allowed or not scope.Alive or character ~= runtime.ctx.player.Character then return allowed end
+        if not scope.Alive or character ~= runtime.ctx.player.Character then return originalCan(character, ...) end
         local caller = debug.info(2, "f")
         local scriptObject = caller and getfenv(caller).script
         local tool = scriptObject and scriptObject.Parent
         if not tool or not tool:IsA("Tool") then tool = character:FindFirstChildOfClass("Tool") end
-        if not tool or not tool:FindFirstChild("Ammo") then return allowed end
+        if not tool or not tool:FindFirstChild("Ammo") then return originalCan(character, ...) end
+        local firing = runtime.prefire
+        local fast = firing and runtime:Value("gun_fullauto")
+        if fast then
+            local body = character:FindFirstChild("BodyEffects")
+            if tool.Ammo.Value <= 0 or (body and body:FindFirstChild("Block")) then
+                -- Preserve native empty/blocked click feedback; the heartbeat never calls this wrapper.
+                return originalCan(character, ...)
+            end
+        end
+        local allowed
+        if firing then allowed = firing:Ready(pipeline, tool, os.clock()) else allowed = originalCan(character, ...) end
+        if not allowed then return nil end
         local handle = tool:FindFirstChild("Handle")
         if not handle then return false end
-        local firing = runtime.prefire
-        local direct = firing and not tool:FindFirstChild("GunClientBurst")
+        local direct = firing and (fast or not tool:FindFirstChild("GunClientBurst"))
         if direct and not firing:Due(tool, os.clock()) then return nil end
         local origin = HitCheck.muzzle(tool, caller, deps.upvalue)
         if not origin then runtime.Errors["hit-check-muzzle"] = "Native muzzle geometry unavailable" return nil end
@@ -6686,7 +6696,8 @@ end
 
 function Prefire.new(runtime, scope)
     return setmetatable({runtime = runtime, scope = scope, callbacks = setmetatable({}, {__mode = "k"}),
-        turns = setmetatable({}, {__mode = "k"}), nextCheck = 0, attempts = 0, early = 0}, Prefire)
+        turns = setmetatable({}, {__mode = "k"}), retries = setmetatable({}, {__mode = "k"}),
+        ping = .05, nextPing = 0, nextCheck = 0, attempts = 0, early = 0}, Prefire)
 end
 
 function Prefire:Origin(tool)
@@ -6763,7 +6774,7 @@ function Prefire:Send(pipeline, tool, origin, target, now)
     runtime.Errors["prefire-drawing"] = not drawn and tostring(drawError) or nil
     local stamp = index and runtime.ctx.workspace:GetServerTimeNow()
     local ammo = tool.Ammo.Value
-    self.turns[tool] = {at = now, ammo = ammo, shotgun = index ~= nil}
+    self:Record(tool, now, index ~= nil)
     for i, pellet in ipairs(plan.pellets) do
         local args = table.clone(pellet.nativeArgs)
         if index then args[7], args[8], args[9], args.n = stamp, index, i, 9 end
@@ -6777,18 +6788,76 @@ end
 
 function Prefire:Due(tool, now)
     local turn = self.turns[tool]
-    if not turn then return true end
+    local stamp = tool:GetAttribute("LocalLastShotAt")
+    local last = math.max(turn and turn.at or -math.huge, type(stamp) == "number" and stamp or -math.huge)
     local fast = self.runtime:Value("gun_fullauto")
-    if fast and not turn.shotgun and tool.Ammo.Value >= turn.ammo then
-        return now - turn.at >= .03
-    end
     local cooldown = tool:FindFirstChild("ShootingCooldown")
     cooldown = cooldown and cooldown.Value or .3
     local shotgun = tool:GetAttribute("SecurityTolerance") ~= nil or tool.Name:find("Shotgun", 1, true)
         or tool.Name == "[Double-Barrel SG]"
-    -- Native single-gun callback overhead is .0095; shotgun callbacks add .05.
-    local overhead = fast and (shotgun and .015 or .002) or (.0095 + (shotgun and .05 or 0))
-    return now - turn.at >= cooldown + overhead
+    if not fast then return now - last >= cooldown + .0095 + (shotgun and .05 or 0) end
+    if turn and tool.Ammo.Value >= turn.ammo and (not stamp or stamp <= turn.at + .02) then
+        -- Do not flood an unacknowledged gun: v3315 can queue multiple real rounds.
+        -- A missing ammo update is uncertain, not proof that the server refused it.
+        if not shotgun then return now - last >= math.max(self.ping + .08, .25) end
+        local retry = self.retries[tool]
+        local budget = not retry or now - retry.start >= 2 or retry.count < 2
+        if budget and now - turn.at >= math.max(self.ping + .08, .12)
+            and now - last < cooldown + .0095 then return true end
+    end
+    local margin = shotgun and .0095 or -math.clamp(self.ping, .03, .08)
+    return now - last >= math.max(.03, cooldown + margin)
+end
+
+function Prefire:Record(tool, now, shotgun)
+    local previous = self.turns[tool]
+    local cooldown = tool:FindFirstChild("ShootingCooldown")
+    if self.runtime:Value("gun_fullauto") and shotgun and previous and cooldown
+        and tool.Ammo.Value >= previous.ammo and now - previous.at < cooldown.Value + .0095 then
+        local retry = self.retries[tool]
+        if not retry or now - retry.start >= 2 then retry = {start = now, count = 0} self.retries[tool] = retry end
+        retry.count += 1
+    end
+    self.turns[tool] = {at = now, ammo = tool.Ammo.Value, shotgun = shotgun}
+    self.lastTool, self.lastSend = tool, now
+end
+
+local slowSwitch = {["[Deagle]"] = true, ["[Rifle]"] = true, ["[Glock]"] = true, ["[Silencer]"] = true}
+local function switchDelay(from, to) return slowSwitch[from] and slowSwitch[to] and .5 or .1 end
+
+function Prefire:Ready(pipeline, tool, now)
+    local r = self.runtime
+    local character = r.ctx.player.Character
+    if self.lastTool and self.lastTool ~= tool and now - self.lastSend < switchDelay(self.lastTool.Name, tool.Name) then return false end
+    if not r:Value("gun_fullauto") then return gameCall(pipeline.deps.canShoot, character) end
+    -- v3315 CanShoot/SwitchCooldown: preserve non-timing gates without the own-gun wait.
+    if not character or tool.Parent ~= character then return false end
+    local humanoid, body = character:FindFirstChild("Humanoid"), character:FindFirstChild("BodyEffects")
+    if not humanoid or humanoid.Health <= 0 or humanoid:GetState() == Enum.HumanoidStateType.Dead or not body then return false end
+    if not tool:FindFirstChild("Handle") or not tool:FindFirstChild("Ammo") or tool.Ammo.Value <= 0
+        or body:FindFirstChild("Block") or tool:GetAttribute("Cooldown") then return false end
+    local world = r.ctx.workspace
+    if world:GetAttribute("SERVER_AIM") or (tool.Name == "[Flintlock]" and world:GetAttribute("FlintlockDisabled")) then return false end
+    if not character:FindFirstChild("FULLY_LOADED_CHAR") or character:GetAttribute("BasketballTeam")
+        or character:GetAttribute("BasketballZone") then return false end
+    for _, name in ipairs({"FORCEFIELD", "GRABBING_CONSTRAINT", "Christmas_Sock", "[CarHitBox]"}) do
+        if character:FindFirstChild(name) then return false end
+    end
+    for _, name in ipairs({"Cuff", "Attacking", "K.O", "Dead", "Reload"}) do
+        local flag = body:FindFirstChild(name)
+        if not flag or not flag:IsA("BoolValue") then return false end
+        if name ~= "Reload" and flag.Value then return false end
+    end
+    local grabbed = body:FindFirstChild("Grabbed")
+    if not grabbed or not grabbed:IsA("ObjectValue") or grabbed.Value then return false end
+    local reload = body:FindFirstChild("Reload")
+    if reload and reload.Value and reload:GetAttribute("ShellReload") ~= tool.Name then return false end
+    for _, pair in ipairs({{"LocalLastFiredGun", "LocalLastGunShotAt", now},
+        {"LastFiredGun", "LastGunShotAt", world:GetServerTimeNow()}}) do
+        local gun, at = character:GetAttribute(pair[1]), character:GetAttribute(pair[2])
+        if gun ~= tool.Name and type(at) == "number" and pair[3] - at < switchDelay(gun, tool.Name) then return false end
+    end
+    return self:Due(tool, now)
 end
 
 function Prefire:Paused()
@@ -6802,19 +6871,25 @@ function Prefire:Manual(tool, origin, now)
     if not runtime:Value("gun_fullauto") or self:Paused() or not self:Due(tool, now) then return end
     local pipeline = runtime.hitCheck
     if not pipeline or pipeline.unavailable then return end
-    -- The native readiness wrapper has already checked this activation.
+    if not self:Ready(pipeline, tool, now) then return end
     return self:Send(pipeline, tool, origin, nil, now)
 end
 
 function Prefire:Tick(now)
-    if now < self.nextCheck then return end
-    self.nextCheck = now + .03
     local runtime = self.runtime
+    local fast = runtime:Value("gun_fullauto")
+    if not fast and now < self.nextCheck then return end
+    self.nextCheck = now + .03
     local automatic = runtime:Value("gun_autofire")
         and (runtime:Value("silent_toggle") or runtime:Value("targeting_sticky"))
     local held = runtime:Value("gun_fullauto") and runtime.ctx.input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
     if not automatic and not held then return end
     if self:Paused() then return end
+    if fast and now >= self.nextPing then
+        self.nextPing = now + .5
+        local ok, value = pcall(function() return runtime.ctx.player:GetNetworkPing() end)
+        if ok and type(value) == "number" and value == value then self.ping = math.clamp(value * 2, 0, 1) end
+    end
     local pipeline, selector = runtime.hitCheck, runtime.targeting
     if not pipeline or pipeline.unavailable then return end
     local target = automatic and selector and selector.selected or nil
@@ -6837,8 +6912,8 @@ function Prefire:Tick(now)
             + (not burst and self:Margin(tool, origin, target) or 0)
         if distance > reach then if held then target = nil else return end end
     end
-    if not gameCall(pipeline.deps.canShoot, character) then return end
-    if burst then
+    if not self:Ready(pipeline, tool, now) then return end
+    if burst and not fast then
         -- Keep the gun's native burst scheduler; never send an invented burst payload.
         self.turns[tool] = {at = now, ammo = ammo.Value, shotgun = true}
         tool:Activate()
@@ -6861,6 +6936,8 @@ function Prefire.update(runtime)
             if runtime.prefire == controller then runtime.prefire, runtime.prefireTarget = nil, nil end
             table.clear(controller.callbacks)
             table.clear(controller.turns)
+            table.clear(controller.retries)
+            controller.lastTool, controller.lastSend = nil, nil
         end)
     end)
 end

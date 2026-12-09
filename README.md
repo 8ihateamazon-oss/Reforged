@@ -4,7 +4,7 @@ Reforged is a Da Hood script for Potassium. This build includes the original UE 
 
 Global Hit Check is built in for supported native gunfire, including manual shooting and Silent Aim. Ordinary predicted misses and uncertain attempts are held. One predicted pellet hit permits the whole shotgun shell. Fake Bullets use full native shooting effects and sound, with Custom Bullet Tracers taking priority over skin beams and normal or Magic Bullet spread.
 
-Main → gun has separate Full Auto and Auto Fire controls, both OFF by default. Auto Fire sits between Full Auto and Auto Reload, fires with effective Silent Aim or Sticky Aim, and includes Prefire. Full Auto supplies hold-to-fire and faster pacing. Targeting alone no longer starts shooting. Disable Auto Fire to stop automatic targeting shots.
+Main → gun has separate Full Auto and Auto Fire controls, both OFF by default. Auto Fire sits between Full Auto and Auto Reload, fires with effective Silent Aim or Sticky Aim, and includes Prefire. Full Auto supplies hold-to-fire, per-frame weapon-aware pacing and individual supported burst rounds. Non-policed guns use bounded latency-aware scheduling; shotguns retain conservative timing. Unacknowledged attempts are limited to avoid queued firing. Targeting alone no longer starts shooting. Disable Auto Fire to stop automatic targeting shots.
 
 Prefire uses closing speed over 60 ms, capped at 40 studs, to start real attempts shortly before range. Shotguns and weapons carrying SecurityTolerance are excluded from the early allowance. Each gun retains its range and native readiness checks. Early requests can be refused or accepted and consume ammunition. Faster client attempts do not guarantee a particular accepted server firing rate.
 
