@@ -6437,6 +6437,7 @@ function HitCheck:Plan(tool, origin)
         local muzzleClear = not blockedMuzzle
         if blockedMuzzle then
             pellet.nativePart = nil
+            args[5], args[6] = nil, nil
             if modified then muzzleClear = not deps.wallShot(plan.character, final[3]) end
         end
         plan.pellets[i] = pellet

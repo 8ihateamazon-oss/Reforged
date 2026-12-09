@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "artifact": "main.lua",
-  "sha256": "3d89b46bf718f51642828118259a5765c67bc2c4d244375dc54bbb0602ee1d61",
-  "bytes": 929653,
+  "sha256": "89dea367dd8d3c8c436dbe4c6ef63b0e0f53118f9f4335bfe665781ff1107309",
+  "bytes": 929693,
   "loader": {
     "sha256": "ae91f0c073259afcbb6e50b11a6a437cb5a44e22c6a4e45315c729f54bd12d83",
     "bytes": 696
