@@ -1,6 +1,8 @@
 # Reforged Enhancements
 
-Reforged is a Da Hood script for Potassium. This build includes the original UE theme presets, Silent Aim with shared Targeting controls, a colourable Sticky Aim tracer, and hybrid Manipulation.
+Reforged is a Da Hood script for Potassium. This build includes the original UE theme presets, Silent Aim with shared Targeting controls, a colourable Sticky Aim tracer, hybrid Manipulation, and Magic Bullet.
+
+Main → Exploits → Magic Bullet combines zero shotgun spread and bounded range enhancement based on each weapon's own Range. Its checkbox controls both effects and defaults off.
 
 Enable Manipulation under Main → Exploits while using Silent Aim or Sticky Aim. It defaults off. For a feature with a Toggle keybind, enable its master switch and press the key to start. Further key presses pause and resume it while the master stays checked.
 
