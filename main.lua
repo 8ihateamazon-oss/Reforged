@@ -6310,6 +6310,8 @@ function FakeBullets.draw(runtime, scope, handler, plan)
                 setthreadidentity(2)
                 local ok, err = pcall(handler.shoot, {Shooter = plan.character, Handle = plan.tool.Handle,
                     ForcedOrigin = plan.origin, AimPosition = endpoint, Range = plan.tool.Range.Value,
+                    Hit = plan.paired and plan.pellets[1].args[5] or nil,
+                    Normal = plan.paired and plan.pellets[1].args[6] or nil,
                     ReplicatedShot = true})
                 setthreadidentity(identity)
                 for _, child in ipairs(plan.tool.Handle:GetChildren()) do
@@ -6324,7 +6326,7 @@ function FakeBullets.draw(runtime, scope, handler, plan)
                     if not before[child] and child:IsA("BasePart") and (child.Position - plan.origin).Magnitude < .1
                         and (child.Name == "BULLET_RAYS" or child.Name == "GunBeam" or child.Name == "LeftGunBeam") then
                         child.CanCollide, child.CanTouch, child.CanQuery = false, false, false
-                        child:SetAttribute("ReforgedFakeBullet", true)
+                        child:SetAttribute(plan.paired and "ReforgedPairedShot" or "ReforgedFakeBullet", true)
                         life:Own(child)
                         if child.Name ~= "BULLET_RAYS" then lifetime = 6 end
                     end
@@ -6536,6 +6538,10 @@ function HitCheck:Outgoing(args, thread)
     if pellet.modified then
         output = table.clone(args)
         for field = 3, 6 do output[field] = pellet.args[field] end
+    end
+    if plan.nextSend == 1 then
+        local paired = self.runtime.doubleTap
+        if paired and paired.BeginShot then paired:BeginShot() end
     end
     plan.nextSend += 1
     self.sent += 1
@@ -7053,6 +7059,48 @@ function DoubleTap:Due(tool, now)
     return not pair or now >= pair.untilAt
 end
 
+function DoubleTap:BeginShot()
+    if self.feedbackLife then self.feedbackLife:Cleanup() end
+    self.hitUntil, self.hitPipeline, self.hitTool = nil, nil, nil
+end
+
+function DoubleTap:Feedback(receipt, args)
+    local r, tool = self.runtime, receipt.tool
+    local life = self.scope:Scope()
+    self.feedbackLife = life
+    life:Defer(function() if self.feedbackLife == life then self.feedbackLife = nil end end)
+    local function changed()
+        if not life.Alive or tool.Ammo.Value > receipt.ammo - 2 then return end
+        life:Cleanup()
+        if not r.Alive or r.hitCheck ~= receipt.pipeline or tool.Parent ~= receipt.character
+            or receipt.character ~= r.ctx.player.Character then return end
+        local ok, err = pcall(FakeBullets.draw, r, self.scope, receipt.pipeline.deps.handler,
+            {paired = true, character = receipt.character, tool = tool, origin = args[3],
+                pellets = {{args = args}}})
+        r.Errors["double-tap-feedback"] = not ok and tostring(err) or nil
+    end
+    life:Connect(tool.Ammo.Changed, changed)
+    life:Delay(tool.ShootingCooldown.Value * 2 + .75, function() life:Cleanup() end)
+    changed()
+end
+
+function DoubleTap:HitMarker(kind)
+    if kind ~= "HitMarker" then return end
+    self.frameHits = (self.frameHits or 0) + 1
+    local r = self.runtime
+    if self.frameHits < 2 or not self.hitUntil or r.hitCheck ~= self.hitPipeline
+        or self.hitTool.Parent ~= r.ctx.player.Character
+        or self.hitPipeline.deps.clock() > self.hitUntil then return end
+    self.hitUntil = nil
+    if r:Value("hit_sounds_disable") or r.ctx.player:GetAttribute("HitMarkers") == false then return end
+    local gui = r.ctx.player:FindFirstChild("PlayerGui")
+    local indicators = gui and gui:FindFirstChild("Indicators")
+    local crosshair = indicators and indicators:FindFirstChild("Crosshair")
+    local marker = crosshair and crosshair:FindFirstChild("Marker")
+    local sound = marker and marker:FindFirstChild("HitSound")
+    if sound then game:GetService("SoundService"):PlayLocalSound(sound) end
+end
+
 function DoubleTap:Emit(receipt, send)
     local r, pipeline, tool = self.runtime, self.runtime.hitCheck, receipt.tool
     if not self.scope.Alive or not r.Alive or pipeline ~= receipt.pipeline
@@ -7065,6 +7113,12 @@ function DoubleTap:Emit(receipt, send)
     self.busy = false
     if not ok then error(err, 0) end
     self.paired += 1
+    self.hitPipeline = pipeline
+    self.hitTool = tool
+    self.hitUntil = pipeline.deps.clock() + tool.ShootingCooldown.Value * 2 + .75
+    r.Errors["double-tap-feedback"] = nil
+    local feedback, feedbackError = pcall(self.Feedback, self, receipt, args)
+    if not feedback then r.Errors["double-tap-feedback"] = tostring(feedbackError) end
     return true
 end
 
@@ -7109,6 +7163,12 @@ function DoubleTap.update(runtime)
         if scope.controller then return end
         local controller = DoubleTap.new(runtime, scope)
         scope.controller, runtime.doubleTap = controller, controller
+        scope:Connect(runtime.ctx.run.RenderStepped, function() controller.frameHits = 0 end)
+        local remote = runtime.ctx.replicated:FindFirstChild("MainEvent")
+        if remote then scope:Connect(remote.OnClientEvent, function(kind)
+            local ok, err = pcall(controller.HitMarker, controller, kind)
+            runtime.Errors["double-tap-hit-sound"] = not ok and tostring(err) or nil
+        end) end
         scope:Defer(function()
             if runtime.doubleTap == controller then runtime.doubleTap = nil end
             table.clear(controller.pairs)
