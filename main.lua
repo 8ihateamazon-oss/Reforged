@@ -5605,15 +5605,17 @@ function Targeting:RefreshWhitelist(removing)
     definition.options, definition.labels = options, labels
 end
 
-function Targeting:Allowed(entry, camera)
+function Targeting:Allowed(entry, camera, paired)
     local runtime = self.runtime
     local player, character = entry.player, entry.character
     if not player.Parent or not character or not character.Parent or player.Character ~= character then return false end
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local root = entry.parts.HumanoidRootPart
-    if not humanoid or humanoid.Health <= 0 or not root then return false end
+    local allowKO = runtime.CombatValue and runtime:CombatValue("targeting_allowko") or runtime:Value("targeting_allowko")
+    local allowDead = paired and allowKO
+    if not humanoid or not allowDead and humanoid.Health <= 0 or not root then return false end
     local body = character:FindFirstChild("BodyEffects")
-    if flag(body, "Dead") or not runtime:Value("targeting_allowko") and flag(body, "K.O") then return false end
+    if not allowDead and flag(body, "Dead") or not allowKO and flag(body, "K.O") then return false end
     if runtime:Value("targeting_spawn_prot") and character:FindFirstChildOfClass("ForceField") then return false end
     if runtime:Value("targeting_whitelist")[tostring(player.UserId)] then return false end
     if runtime:Value("targeting_ignorecrew") then
@@ -5645,8 +5647,8 @@ function Targeting:Visible(character, part, camera)
     return not hit or hit.Instance:IsDescendantOf(character)
 end
 
-function Targeting:Candidate(entry, cursor, camera, locked)
-    if not self:Allowed(entry, camera) then return nil end
+function Targeting:Candidate(entry, cursor, camera, locked, paired)
+    if not self:Allowed(entry, camera, paired) then return nil end
     local runtime = self.runtime
     local closest = runtime:Value("silent_closestpart")
     local blacklist = runtime:Value("evidence:Main:targeting:closest part blacklist")
@@ -5818,7 +5820,7 @@ local function bodyOf(part, world)
     end
 end
 
-function MagicBullet.enhance(runtime, args, decision)
+function MagicBullet.enhance(runtime, args, decision, paired)
     local state = runtime.magicBullet
     if not state or not runtime:Value("exploits_magic") then return nil end
     local handle, origin, endpoint = args[2], args[3], args[4]
@@ -5853,13 +5855,13 @@ function MagicBullet.enhance(runtime, args, decision)
     local selector = runtime.targeting
     local entry = selector and selector.entries[player]
     local camera = world.CurrentCamera
-    if not entry or player == runtime.ctx.player or not selector:Allowed(entry, camera) then return nil end
+    if not entry or player == runtime.ctx.player or not selector:Allowed(entry, camera, paired) then return nil end
     local part = hit.Instance
     if decision then
         local target = decision.target
         if target.player ~= player or target.character ~= model or target.part.Parent ~= model then return nil end
         local candidate = selector:Candidate(entry, runtime.ctx.input:GetMouseLocation(), camera,
-            runtime:Value("targeting_sticky") and selector.locked == player)
+            runtime:Value("targeting_sticky") and selector.locked == player, paired)
         if not candidate or candidate.part ~= target.part then return nil end
         part = target.part
     elseif runtime:Value("targeting_visibleonly") and not selector:Visible(model, part, camera) then
@@ -6030,7 +6032,7 @@ function Manipulation:Rewrite(args, thread)
     return output
 end
 
-function Manipulation:Manipulate(args, decision)
+function Manipulation:Manipulate(args, decision, paired)
     local runtime = self.runtime
     if not decision or not decision.redirected or not decision.target
         or os.clock() - decision.at > .25 or not runtime.Alive
@@ -6047,9 +6049,9 @@ function Manipulation:Manipulate(args, decision)
     -- Reapply current filters to the same player and part without selecting somebody else.
     local selector = runtime.targeting
     local entry = selector and selector.entries[target.player]
-    if not entry or not selector:Allowed(entry, runtime.ctx.workspace.CurrentCamera) then return nil end
+    if not entry or not selector:Allowed(entry, runtime.ctx.workspace.CurrentCamera, paired) then return nil end
     local candidate = selector:Candidate(entry, runtime.ctx.input:GetMouseLocation(), runtime.ctx.workspace.CurrentCamera,
-        runtime:Value("targeting_sticky") and selector.locked == target.player)
+        runtime:Value("targeting_sticky") and selector.locked == target.player, paired)
     if not candidate or candidate.part ~= target.part then return nil end
     local clone = runtime.clones and runtime.clones.avatar
     local from, claim = self.route:Solve({origin = origin, position = decision.position, root = root,
@@ -6067,12 +6069,12 @@ function Manipulation.install(scope, consumer)
         and type(setnamecallmethod) == "function" and type(newcclosure) == "function", "Manipulation hook APIs unavailable")
     local env = getgenv()
     local broker = env.ReforgedManipulationTransport
-    if broker and (broker.version == 1 or broker.version == 2) then
+    if broker and (broker.version == 1 or broker.version == 2 or broker.version == 3) then
         assert(not broker.consumer, "Another Manipulation owner is active")
         broker = nil
     end
     if not broker then
-        broker = {version = 3}
+        broker = {version = 4}
         local original
         local dispatch = newcclosure(function(remote, ...)
             local method = getnamecallmethod()
@@ -6091,6 +6093,10 @@ function Manipulation.install(scope, consumer)
                         local doubleTap = runtime and runtime.doubleTap
                         if doubleTap and receipt then
                             local paired, err = pcall(doubleTap.After, doubleTap, receipt, function(follow)
+                                if receipt.delayed then
+                                    -- The deferred task has no original namecall frame. Pair() has revalidated this one-use packet.
+                                    return remote.FireServer(remote, table.unpack(follow, 1, follow.n))
+                                end
                                 setnamecallmethod(method)
                                 return original(remote, table.unpack(follow, 1, follow.n))
                             end)
@@ -6107,7 +6113,7 @@ function Manipulation.install(scope, consumer)
         broker.dispatch = dispatch
         env.ReforgedManipulationTransport = broker
     end
-    assert(broker.version == 3 and not broker.consumer, "Another Manipulation owner is active")
+    assert(broker.version == 4 and not broker.consumer, "Another Manipulation owner is active")
     local remote = consumer.runtime.ctx.replicated:FindFirstChild("MainEvent")
     assert(remote and remote:IsA("RemoteEvent"), "MainEvent unavailable")
     broker.remote, broker.consumer = remote, consumer
@@ -6399,7 +6405,7 @@ function HitCheck:Offsets(tool)
     return offsets, index
 end
 
-function HitCheck:Eligible(part)
+function HitCheck:Eligible(part, paired)
     if typeof(part) ~= "Instance" then return false end
     local r = self.runtime
     local model = part.Parent
@@ -6408,22 +6414,23 @@ function HitCheck:Eligible(part)
         model = model.Parent
     end
     local humanoid = model and model:FindFirstChildOfClass("Humanoid")
-    if not humanoid or humanoid.Health <= 0 or model:FindFirstChildOfClass("ForceField") then return false end
+    local allowDead = paired and r:CombatValue("targeting_allowko")
+    if not humanoid or not allowDead and humanoid.Health <= 0 or model:FindFirstChildOfClass("ForceField") then return false end
     local player = r.ctx.players:GetPlayerFromCharacter(model)
     local entry = player and r.targeting and r.targeting.entries[player]
-    if not entry or player == r.ctx.player or not r.targeting:Allowed(entry, r.ctx.workspace.CurrentCamera) then return false end
+    if not entry or player == r.ctx.player or not r.targeting:Allowed(entry, r.ctx.workspace.CurrentCamera, paired) then return false end
     local body = model:FindFirstChild("BodyEffects")
     for _, name in ipairs({"Dead"}) do
         local value = body and body:FindFirstChild(name)
-        if value and value.Value then return false end
+        if not allowDead and value and value.Value then return false end
     end
     return true
 end
 
-function HitCheck:Modify(tool, args, decision, automaticTarget)
+function HitCheck:Modify(tool, args, decision, automaticTarget, paired)
     local r, modified = self.runtime, nil
-    if r.shotModifiers then modified = r.shotModifiers:Manipulate(args, decision) end
-    if r:Value("exploits_magic") then modified = MagicBullet.enhance(r, modified or args, decision) or modified end
+    if r.shotModifiers then modified = r.shotModifiers:Manipulate(args, decision, paired) end
+    if r:Value("exploits_magic") then modified = MagicBullet.enhance(r, modified or args, decision, paired) or modified end
     if r.prefire and automaticTarget and decision and decision.redirected then
         modified = r.prefire:Claim(tool, modified or args, decision, self.deps.params, automaticTarget) or modified
     end
@@ -6539,34 +6546,63 @@ function HitCheck:Outgoing(args, thread)
         receipt = {pipeline = self, tool = plan.tool, character = plan.character,
             at = self.deps.clock(), ammo = plan.tool.Ammo.Value, args = table.clone(output),
             nativeArgs = table.clone(pellet.nativeArgs), decision = pellet.decision, automaticTarget = plan.automaticTarget}
-        self.receipts[receipt] = true
+        self.receipts[receipt] = receipt.at + .25
     end
     return output, receipt
 end
 
+function HitCheck:HoldPair(receipt, untilAt)
+    local deadline = self.receipts[receipt]
+    if not deadline or self.deps.clock() > deadline then return false end
+    self.receipts[receipt] = untilAt
+    receipt.delayed = true
+    return true
+end
+
 function HitCheck:Pair(receipt)
-    if not self.receipts[receipt] then return nil end
+    local deadline = self.receipts[receipt]
+    if not deadline or self.deps.clock() > deadline then return nil end
     self.receipts[receipt] = nil
     local r, tool, args = self.runtime, receipt.tool, receipt.args
     if not r.Alive or r.hitCheck ~= self or tool.Parent ~= receipt.character
-        or receipt.character ~= r.ctx.player.Character or self.deps.clock() - receipt.at > .25
-        or not self:Eligible(args[5]) or not finite(args[3]) or not finite(args[4]) then return nil end
+        or receipt.character ~= r.ctx.player.Character
+        or not self:Eligible(args[5], true) or not finite(args[3]) or not finite(args[4]) then return nil end
     local range = tool:FindFirstChild("Range")
     self.deps.filter(r, self.deps.params)
-    local modified = self:Modify(tool, receipt.nativeArgs, receipt.decision, receipt.automaticTarget)
+    local targetCharacter = args[5].Parent
+    while targetCharacter and targetCharacter ~= r.ctx.workspace
+        and not (targetCharacter:IsA("Model") and targetCharacter:FindFirstChildOfClass("Humanoid")) do
+        targetCharacter = targetCharacter.Parent
+    end
+    local native, decision = receipt.nativeArgs, receipt.decision
+    if receipt.delayed then
+        local origin = r.prefire:Origin(tool)
+        local offset = args[5].Position - origin
+        if not range or offset.Magnitude < .0001 then return nil end
+        local hit = r.ctx.workspace:Raycast(origin, offset.Unit * range.Value, self.deps.params)
+        native = table.clone(native)
+        native[3], native[4] = origin, hit and hit.Position or origin + offset.Unit * math.min(offset.Magnitude, range.Value)
+        native[5], native[6] = hit and hit.Instance, hit and hit.Normal
+        if decision then
+            decision = table.clone(decision)
+            decision.at, decision.origin, decision.position = self.deps.clock(), origin, args[5].Position
+        end
+    end
+    local modified = self:Modify(tool, native, decision, receipt.automaticTarget, true)
     if modified then
         -- Modifiers own their validated claim/route contract: a pullback endpoint need not touch the body.
-        if modified[5] ~= receipt.args[5] or not self:Eligible(modified[5]) or not finite(modified[3]) or not finite(modified[4])
+        if modified[5] ~= receipt.args[5] or not self:Eligible(modified[5], true) or not finite(modified[3]) or not finite(modified[4])
             or self.deps.wallShot and self.deps.wallShot(receipt.character, modified[3]) then return nil end
         self.sent += 1
         return modified
     end
-    args = receipt.nativeArgs
+    args = native
     local offset = args[4] - args[3]
-    if not self:Eligible(args[5]) or not range or offset.Magnitude < .0001 or offset.Magnitude > range.Value + .01 then return nil end
+    if not self:Eligible(args[5], true) or not args[5]:IsDescendantOf(targetCharacter)
+        or not range or offset.Magnitude < .0001 or offset.Magnitude > range.Value + .01 then return nil end
     if self.deps.wallShot and self.deps.wallShot(receipt.character, args[3]) then return nil end
     local ray = r.ctx.workspace:Raycast(args[3], offset.Unit * (offset.Magnitude + .1), self.deps.params)
-    if not ray or not ray.Instance:IsDescendantOf(args[5].Parent) then return nil end
+    if not ray or not ray.Instance:IsDescendantOf(targetCharacter) then return nil end
     self.sent += 1
     return table.clone(args)
 end
@@ -7017,6 +7053,21 @@ function DoubleTap:Due(tool, now)
     return not pair or now >= pair.untilAt
 end
 
+function DoubleTap:Emit(receipt, send)
+    local r, pipeline, tool = self.runtime, self.runtime.hitCheck, receipt.tool
+    if not self.scope.Alive or not r.Alive or pipeline ~= receipt.pipeline
+        or not r:CombatValue("exploits_doubletap") or tool.Parent ~= r.ctx.player.Character
+        or tool.Ammo.Value < 1 or not r.prefire:Ready(pipeline, tool, pipeline.deps.clock(), true) then return false end
+    local args = pipeline:Pair(receipt)
+    if not args then return false end
+    self.busy = true
+    local ok, err = pcall(send, args)
+    self.busy = false
+    if not ok then error(err, 0) end
+    self.paired += 1
+    return true
+end
+
 function DoubleTap:After(receipt, send)
     local r = self.runtime
     if self.busy or not self.scope.Alive or not r.Alive or not receipt
@@ -7032,14 +7083,23 @@ function DoubleTap:After(receipt, send)
         or not self:Due(tool, now) then return false end
     if not r.prefire or not r.prefire:Ready(pipeline, tool, now, true) then return false end
     self.consumed[receipt] = true
-    local args = pipeline:Pair(receipt)
-    if not args then return false end
-    self.pairs[tool] = {untilAt = now + cooldown.Value * 2 + .0095}
-    self.busy = true
-    local ok, err = pcall(send, args)
-    self.busy = false
-    if not ok then error(err, 0) end
-    self.paired += 1
+    local reservation = {untilAt = now + cooldown.Value * 2 + .0095}
+    self.pairs[tool] = reservation
+    if r:CombatValue("targeting_allowko") then
+        local sent = self:Emit(receipt, send)
+        if not sent then self.pairs[tool] = nil end
+        return sent
+    end
+    local delay = cooldown.Value + .0095
+    if not pipeline:HoldPair(receipt, now + delay + .25) then return false end
+    local done = false
+    self.scope:Delay(delay, function()
+        if done then return end
+        done = true
+        local ok, err = pcall(self.Emit, self, receipt, send)
+        if not ok then r.Errors["double-tap"] = tostring(err)
+        elseif not err and self.pairs[tool] == reservation then self.pairs[tool] = nil end
+    end)
     return true
 end
 
@@ -7177,7 +7237,7 @@ function Runtime:RagebotActive()
     return self.Alive and owner~=nil and owner.Alive==true
 end
 function Runtime:CombatValue(id)
-    if (id=="exploits_doubletap"or id=="exploits_manipulation")and self:RagebotActive()then return true end
+    if (id=="exploits_doubletap"or id=="exploits_manipulation"or id=="targeting_allowko")and self:RagebotActive()then return true end
     return self:Value(id)
 end
 -- Only local movement/animation consumers use this actor. Gameplay keeps ctx.player.Character.
