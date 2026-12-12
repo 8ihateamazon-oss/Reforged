@@ -130,6 +130,8 @@ Spec.controls.targeting_visibleonly.note="Require a clear camera-to-body sight l
 toggle("target_tracer")
 toggle("exploits_manipulation")
 toggle("exploits_magic")
+toggle("exploits_doubletap")
+Spec.controls.exploits_doubletap.note="Pair valid Rifle and Revolver shots with one queued follow-up."
 toggle("gun_fullauto")
 toggle("gun_autofire")
 Spec.controls.gun_fullauto.note="Hold fire to keep shooting with faster pacing."
@@ -6032,8 +6034,8 @@ function Manipulation:Manipulate(args, decision)
     local runtime = self.runtime
     if not decision or not decision.redirected or not decision.target
         or os.clock() - decision.at > .25 or not runtime.Alive
-        or not runtime:Value("exploits_manipulation")
-        or not (runtime:Value("silent_toggle") or runtime:Value("targeting_sticky")) then return nil end
+        or not runtime:CombatValue("exploits_manipulation")
+        or not (runtime:Value("silent_toggle") or runtime:Value("targeting_sticky") or runtime:RagebotActive()) then return nil end
     local handle, origin = args[2], args[3]
     if typeof(handle) ~= "Instance" or typeof(origin) ~= "Vector3" then return nil end
     local tool, target = handle.Parent, decision.target
@@ -6065,12 +6067,12 @@ function Manipulation.install(scope, consumer)
         and type(setnamecallmethod) == "function" and type(newcclosure) == "function", "Manipulation hook APIs unavailable")
     local env = getgenv()
     local broker = env.ReforgedManipulationTransport
-    if broker and broker.version == 1 then
+    if broker and (broker.version == 1 or broker.version == 2) then
         assert(not broker.consumer, "Another Manipulation owner is active")
         broker = nil
     end
     if not broker then
-        broker = {version = 2}
+        broker = {version = 3}
         local original
         local dispatch = newcclosure(function(remote, ...)
             local method = getnamecallmethod()
@@ -6078,12 +6080,24 @@ function Manipulation.install(scope, consumer)
             if current and method == "FireServer" and remote == broker.remote then
                 local args = table.pack(...)
                 if args[1] == "ShootGun" then
-                    local ok, rewritten = pcall(current.Rewrite, current, args, coroutine.running())
+                    local ok, rewritten, receipt = pcall(current.Rewrite, current, args, coroutine.running())
                     if not ok then current.errors += 1 end
                     -- Potassium's namecall method can change during helper calls.
                     setnamecallmethod(method)
                     if ok and rewritten == false or not ok and current.runtime.hitCheck then return end
-                    if ok and rewritten then return original(remote, table.unpack(rewritten, 1, rewritten.n)) end
+                    if ok and rewritten then
+                        local result = table.pack(original(remote, table.unpack(rewritten, 1, rewritten.n)))
+                        local runtime = current.runtime
+                        local doubleTap = runtime and runtime.doubleTap
+                        if doubleTap and receipt then
+                            local paired, err = pcall(doubleTap.After, doubleTap, receipt, function(follow)
+                                setnamecallmethod(method)
+                                return original(remote, table.unpack(follow, 1, follow.n))
+                            end)
+                            runtime.Errors["double-tap"] = not paired and tostring(err) or nil
+                        end
+                        return table.unpack(result, 1, result.n)
+                    end
                     return original(remote, table.unpack(args, 1, args.n))
                 end
             end
@@ -6093,7 +6107,7 @@ function Manipulation.install(scope, consumer)
         broker.dispatch = dispatch
         env.ReforgedManipulationTransport = broker
     end
-    assert(broker.version == 2 and not broker.consumer, "Another Manipulation owner is active")
+    assert(broker.version == 3 and not broker.consumer, "Another Manipulation owner is active")
     local remote = consumer.runtime.ctx.replicated:FindFirstChild("MainEvent")
     assert(remote and remote:IsA("RemoteEvent"), "MainEvent unavailable")
     broker.remote, broker.consumer = remote, consumer
@@ -6105,8 +6119,8 @@ function Manipulation.install(scope, consumer)
 end
 
 function Manipulation.update(runtime)
-    local aiming = runtime:Value("silent_toggle") or runtime:Value("targeting_sticky")
-    local manipulating = runtime:Value("exploits_manipulation") and aiming
+    local aiming = runtime:Value("silent_toggle") or runtime:Value("targeting_sticky") or runtime:RagebotActive()
+    local manipulating = runtime:CombatValue("exploits_manipulation") and aiming
     runtime:Use("manipulation", runtime.hitCheck ~= nil or manipulating or runtime:Value("exploits_magic"), function(scope)
         if not scope.consumer then
             scope.consumer = Manipulation.new(runtime)
@@ -6349,7 +6363,8 @@ end
 
 function HitCheck.new(runtime, deps)
     return setmetatable({runtime = runtime, deps = deps, pending = setmetatable({}, {__mode = "k"}),
-        heldUntil = setmetatable({}, {__mode = "k"}), allowed = 0, held = 0, sent = 0}, HitCheck)
+        heldUntil = setmetatable({}, {__mode = "k"}), receipts = setmetatable({}, {__mode = "k"}),
+        allowed = 0, held = 0, sent = 0}, HitCheck)
 end
 
 function HitCheck:Offsets(tool)
@@ -6405,6 +6420,16 @@ function HitCheck:Eligible(part)
     return true
 end
 
+function HitCheck:Modify(tool, args, decision, automaticTarget)
+    local r, modified = self.runtime, nil
+    if r.shotModifiers then modified = r.shotModifiers:Manipulate(args, decision) end
+    if r:Value("exploits_magic") then modified = MagicBullet.enhance(r, modified or args, decision) or modified end
+    if r.prefire and automaticTarget and decision and decision.redirected then
+        modified = r.prefire:Claim(tool, modified or args, decision, self.deps.params, automaticTarget) or modified
+    end
+    return modified
+end
+
 function HitCheck:Plan(tool, origin)
     local r, deps = self.runtime, self.deps
     assert(tool and tool.Parent == r.ctx.player.Character and finite(origin), "Invalid firing actor")
@@ -6414,7 +6439,7 @@ function HitCheck:Plan(tool, origin)
     local offsets, index = self:Offsets(tool)
     deps.filter(r, deps.params)
     local plan = {tool = tool, character = tool.Parent, origin = origin, at = deps.clock(), index = index,
-        pellets = {}, eligibleParts = {}, nextAim = 1, nextSend = 1, allowed = false}
+        pellets = {}, eligibleParts = {}, nextAim = 1, nextSend = 1, allowed = false, automaticTarget = r.prefireTarget}
     local blockedMuzzle = deps.wallShot and deps.wallShot(plan.character, origin)
     for i, offset in ipairs(offsets) do
         local direction, distance, target, position, firingTool
@@ -6430,15 +6455,10 @@ function HitCheck:Plan(tool, origin)
         local args = table.pack("ShootGun", tool.Handle, origin, endpoint, hit and hit.Instance, hit and hit.Normal)
         local decision = aiming and {at = plan.at, tool = firingTool or tool, origin = origin,
             target = target, position = position, redirected = redirected} or nil
-        local modified
-        if r.shotModifiers then modified = r.shotModifiers:Manipulate(args, decision) end
-        if r:Value("exploits_magic") then modified = MagicBullet.enhance(r, modified or args, decision) or modified end
-        if r.prefire and r.prefireTarget and decision and decision.redirected then
-            modified = r.prefire:Claim(tool, modified or args, decision, deps.params) or modified
-        end
+        local modified = self:Modify(tool, args, decision, plan.automaticTarget)
         local final = modified or args
         local pellet = {direction = direction, distance = distance, args = final, nativeArgs = args, nativePart = args[5],
-            visualEndpoint = endpoint, modified = modified ~= nil}
+            visualEndpoint = endpoint, modified = modified ~= nil, decision = decision}
         local muzzleClear = not blockedMuzzle
         if blockedMuzzle then
             pellet.nativePart = nil
@@ -6513,7 +6533,42 @@ function HitCheck:Outgoing(args, thread)
     plan.nextSend += 1
     self.sent += 1
     if plan.nextSend > #plan.pellets then self.pending[thread] = nil end
-    return output
+    local receipt
+    if self.runtime.doubleTap and self.runtime:CombatValue("exploits_doubletap")
+        and not plan.index and #plan.pellets == 1 then
+        receipt = {pipeline = self, tool = plan.tool, character = plan.character,
+            at = self.deps.clock(), ammo = plan.tool.Ammo.Value, args = table.clone(output),
+            nativeArgs = table.clone(pellet.nativeArgs), decision = pellet.decision, automaticTarget = plan.automaticTarget}
+        self.receipts[receipt] = true
+    end
+    return output, receipt
+end
+
+function HitCheck:Pair(receipt)
+    if not self.receipts[receipt] then return nil end
+    self.receipts[receipt] = nil
+    local r, tool, args = self.runtime, receipt.tool, receipt.args
+    if not r.Alive or r.hitCheck ~= self or tool.Parent ~= receipt.character
+        or receipt.character ~= r.ctx.player.Character or self.deps.clock() - receipt.at > .25
+        or not self:Eligible(args[5]) or not finite(args[3]) or not finite(args[4]) then return nil end
+    local range = tool:FindFirstChild("Range")
+    self.deps.filter(r, self.deps.params)
+    local modified = self:Modify(tool, receipt.nativeArgs, receipt.decision, receipt.automaticTarget)
+    if modified then
+        -- Modifiers own their validated claim/route contract: a pullback endpoint need not touch the body.
+        if modified[5] ~= receipt.args[5] or not self:Eligible(modified[5]) or not finite(modified[3]) or not finite(modified[4])
+            or self.deps.wallShot and self.deps.wallShot(receipt.character, modified[3]) then return nil end
+        self.sent += 1
+        return modified
+    end
+    args = receipt.nativeArgs
+    local offset = args[4] - args[3]
+    if not self:Eligible(args[5]) or not range or offset.Magnitude < .0001 or offset.Magnitude > range.Value + .01 then return nil end
+    if self.deps.wallShot and self.deps.wallShot(receipt.character, args[3]) then return nil end
+    local ray = r.ctx.workspace:Raycast(args[3], offset.Unit * (offset.Magnitude + .1), self.deps.params)
+    if not ray or not ray.Instance:IsDescendantOf(args[5].Parent) then return nil end
+    self.sent += 1
+    return table.clone(args)
 end
 
 function HitCheck.bind(scope, runtime, handler, deps)
@@ -6577,6 +6632,7 @@ function HitCheck.bind(scope, runtime, handler, deps)
         silent = silent and silent.hook
         if silent and silent.original == aim then silent.original = originalAim end
         table.clear(pipeline.pending)
+        table.clear(pipeline.receipts)
         if runtime.hitCheck == pipeline then runtime.hitCheck = nil end
     end)
     return pipeline
@@ -6727,9 +6783,9 @@ function Prefire:Margin(tool, origin, target)
         root and root.AssemblyLinearVelocity or Vector3.zero)
 end
 
-function Prefire:Claim(tool, args, decision, params)
+function Prefire:Claim(tool, args, decision, params, automaticTarget)
     if not self.runtime:Value("gun_autofire") then return nil end
-    local target = self.runtime.prefireTarget
+    local target = automaticTarget or self.runtime.prefireTarget
     local aimed = decision.target
     if not target or not aimed or aimed.player ~= target.player or aimed.character ~= target.character
         or aimed.part ~= target.part or not decision.redirected then return nil end
@@ -6787,6 +6843,7 @@ function Prefire:Send(pipeline, tool, origin, target, now)
 end
 
 function Prefire:Due(tool, now)
+    if self.runtime.doubleTap and not self.runtime.doubleTap:Due(tool, now) then return false end
     local turn = self.turns[tool]
     local stamp = tool:GetAttribute("LocalLastShotAt")
     local last = math.max(turn and turn.at or -math.huge, type(stamp) == "number" and stamp or -math.huge)
@@ -6825,11 +6882,11 @@ end
 local slowSwitch = {["[Deagle]"] = true, ["[Rifle]"] = true, ["[Glock]"] = true, ["[Silencer]"] = true}
 local function switchDelay(from, to) return slowSwitch[from] and slowSwitch[to] and .5 or .1 end
 
-function Prefire:Ready(pipeline, tool, now)
+function Prefire:Ready(pipeline, tool, now, paired)
     local r = self.runtime
     local character = r.ctx.player.Character
     if self.lastTool and self.lastTool ~= tool and now - self.lastSend < switchDelay(self.lastTool.Name, tool.Name) then return false end
-    if not r:Value("gun_fullauto") then return gameCall(pipeline.deps.canShoot, character) end
+    if not paired and not r:Value("gun_fullauto") then return gameCall(pipeline.deps.canShoot, character) end
     -- v3315 CanShoot/SwitchCooldown: preserve non-timing gates without the own-gun wait.
     if not character or tool.Parent ~= character then return false end
     local humanoid, body = character:FindFirstChild("Humanoid"), character:FindFirstChild("BodyEffects")
@@ -6857,7 +6914,7 @@ function Prefire:Ready(pipeline, tool, now)
         local gun, at = character:GetAttribute(pair[1]), character:GetAttribute(pair[2])
         if gun ~= tool.Name and type(at) == "number" and pair[3] - at < switchDelay(gun, tool.Name) then return false end
     end
-    return self:Due(tool, now)
+    return paired or self:Due(tool, now)
 end
 
 function Prefire:Paused()
@@ -6943,6 +7000,64 @@ function Prefire.update(runtime)
 end
 
 return Prefire
+
+end)()
+local DoubleTap = (function()
+local DoubleTap = {name = "Double Tap"}
+DoubleTap.__index = DoubleTap
+local supported = {["[Rifle]"] = true, ["[Revolver]"] = true}
+
+function DoubleTap.new(runtime, scope)
+    return setmetatable({runtime = runtime, scope = scope, pairs = setmetatable({}, {__mode = "k"}),
+        consumed = setmetatable({}, {__mode = "k"}), paired = 0, busy = false}, DoubleTap)
+end
+
+function DoubleTap:Due(tool, now)
+    local pair = self.pairs[tool]
+    return not pair or now >= pair.untilAt
+end
+
+function DoubleTap:After(receipt, send)
+    local r = self.runtime
+    if self.busy or not self.scope.Alive or not r.Alive or not receipt
+        or self.consumed[receipt] or not r:CombatValue("exploits_doubletap") then return false end
+    local pipeline, tool = r.hitCheck, receipt.tool
+    if not pipeline or receipt.pipeline ~= pipeline or not tool or not supported[tool.Name]
+        or tool:GetAttribute("SecurityTolerance") ~= nil or tool.Parent ~= r.ctx.player.Character then return false end
+    local now = pipeline.deps.clock()
+    local ammo, cooldown = tool.Ammo, tool.ShootingCooldown
+    if now - receipt.at > .25 or now < receipt.at or not ammo or ammo.Value < 1
+        or not cooldown or type(cooldown.Value) ~= "number" or cooldown.Value <= 0
+        or cooldown.Value >= math.huge or not receipt.ammo or receipt.ammo < 2
+        or not self:Due(tool, now) then return false end
+    if not r.prefire or not r.prefire:Ready(pipeline, tool, now, true) then return false end
+    self.consumed[receipt] = true
+    local args = pipeline:Pair(receipt)
+    if not args then return false end
+    self.pairs[tool] = {untilAt = now + cooldown.Value * 2 + .0095}
+    self.busy = true
+    local ok, err = pcall(send, args)
+    self.busy = false
+    if not ok then error(err, 0) end
+    self.paired += 1
+    return true
+end
+
+function DoubleTap.update(runtime)
+    -- Keep reservations alive when the checkbox changes: a forwarded pair cannot be recalled.
+    runtime:Use("double-tap", true, function(scope)
+        if scope.controller then return end
+        local controller = DoubleTap.new(runtime, scope)
+        scope.controller, runtime.doubleTap = controller, controller
+        scope:Defer(function()
+            if runtime.doubleTap == controller then runtime.doubleTap = nil end
+            table.clear(controller.pairs)
+            table.clear(controller.consumed)
+        end)
+    end)
+end
+
+return DoubleTap
 
 end)()
 local SilentAimView = (function()
@@ -7057,6 +7172,14 @@ function Runtime:MountStatus()
     return self.status
 end
 function Runtime:Value(id)return FeatureSpec.value(self.ctx.values(),id)end
+function Runtime:RagebotActive()
+    local owner=self.scopes.ragebot
+    return self.Alive and owner~=nil and owner.Alive==true
+end
+function Runtime:CombatValue(id)
+    if (id=="exploits_doubletap"or id=="exploits_manipulation")and self:RagebotActive()then return true end
+    return self:Value(id)
+end
 -- Only local movement/animation consumers use this actor. Gameplay keeps ctx.player.Character.
 function Runtime:ControlledCharacter()
     local avatar=self.clones and self.clones.avatar
@@ -7150,7 +7273,7 @@ function Runtime:Sync()
     if self.busy then self.pendingSync=true return end
     self.pendingSync=false
     self.busy=true
-    for _,module in ipairs({SkinFeedback,Targeting,TargetTracer,HitCheck,Prefire,MagicBullet,Manipulation,SilentAim,SilentAimView,WorldFeatures,CharacterFeatures,CharacterUtilities,AntiTrip,AntiStomp,CharacterAnimation,CharacterVoid,PerfectBlock,ReportMonitor,VisualFeatures,PositionIndicator,AppearanceFeatures,WeaponVisuals,SkinFeatures,ESPFeatures,EffectFeatures,MiscFeatures,LuaFeatures})do
+    for _,module in ipairs({SkinFeedback,Targeting,TargetTracer,HitCheck,Prefire,DoubleTap,MagicBullet,Manipulation,SilentAim,SilentAimView,WorldFeatures,CharacterFeatures,CharacterUtilities,AntiTrip,AntiStomp,CharacterAnimation,CharacterVoid,PerfectBlock,ReportMonitor,VisualFeatures,PositionIndicator,AppearanceFeatures,WeaponVisuals,SkinFeatures,ESPFeatures,EffectFeatures,MiscFeatures,LuaFeatures})do
         if not self.Alive then break end
         local ok,err=true,nil
         if module~=CharacterFeatures or not self.antiStompReturning then ok,err=pcall(module.update,self)end
@@ -8335,20 +8458,6 @@ local Schema = game:GetService("HttpService"):JSONDecode([====[{
           "suffix": ""
         },
         {
-          "id": "exploits_car_kill",
-          "type": "Toggle",
-          "label": "kill targets vehicle",
-          "value": false,
-          "multi": false,
-          "disabled": true,
-          "evidence": "Config confirmed; see screenshot evidence index",
-          "primary": true,
-          "order": 2,
-          "swatches": [],
-          "labelEvidence": "Visible in supplied original screenshot",
-          "suffix": ""
-        },
-        {
           "id": "exploits_firerate",
           "type": "Slider",
           "label": "firerate",
@@ -8366,6 +8475,18 @@ local Schema = game:GetService("HttpService"):JSONDecode([====[{
             100
           ],
           "rangeEvidence": "Provisional display range inferred from photographed fill and percent/time domain; not recovered source"
+        },
+        {
+          "id": "exploits_doubletap",
+          "label": "double tap",
+          "type": "Toggle",
+          "value": false,
+          "disabled": true,
+          "evidence": "Owner-approved paired Rifle/Revolver firing, 10 December2026",
+          "primary": true,
+          "order": 2,
+          "swatches": [],
+          "suffix": ""
         }
       ],
       "pairs": []
@@ -15048,6 +15169,7 @@ local Schema = game:GetService("HttpService"):JSONDecode([====[{
     "desync_visualizer_enabled",
     "chat_spam_order",
     "desync_enabled",
+    "exploits_car_kill",
     "desync_visualizer_copy_animations",
     "ragebot_abuse_spawn",
     "INVISIBLE_IGNORE_ME_THANKS",
