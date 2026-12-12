@@ -31,3 +31,5 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/8ihateamazon-oss/Refo
 Each loader execution requests main.lua with a timestamp query. HTTP caches can affect freshness. Re-execute the loader to pick up a published update.
 
 release.json records the SHA-256 and byte length of main.lua for publication verification. The loader does not validate this manifest at runtime.
+
+Sticky Aim selects the nearest eligible player within the acquisition FOV each time it starts. Pause and reactivate its key to choose a new player while keeping the master enabled. During an activation, the player stays locked outside the FOV and through temporary invalid states.

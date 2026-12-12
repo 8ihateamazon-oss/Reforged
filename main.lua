@@ -121,7 +121,7 @@ Spec.controls.silent_closestpart.note="Use the nearest allowed body part to the 
 Spec.controls.silent_hitchance.note="Chance to redirect each pellet."
 Spec.controls.silent_fov_settings.note="Choose which gradients use Moving and Rotation."
 Spec.controls.silent_fov_lerp.note="Smooth the visible circle; selection follows the actual cursor."
-Spec.controls.targeting_sticky.note="Keep the same player through death, respawn and temporary exclusion."
+Spec.controls.targeting_sticky.note="Acquire on activation; keep that player until paused."
 Spec.controls.targeting_sticky_flags.note="Keep searching if the first lock attempt finds nobody."
 Spec.controls.targeting_whitelist.note="Exclude selected players."
 Spec.controls.targeting_ignorecrew.note="Exclude your crew and non-neutral team."
@@ -5677,7 +5677,7 @@ function Targeting:Step(cursor, camera)
     if armed ~= self.armed then
         self.armed, self.locked, self.attempted = armed, nil, false
     end
-    if sticky and not self.active and not self.locked then self.attempted = false end
+    if sticky and not self.active then self.locked, self.attempted = nil, false end
     self.active = sticky
     self.selected = nil
     if not camera or not (runtime:Value("silent_toggle") or sticky) then return nil end
