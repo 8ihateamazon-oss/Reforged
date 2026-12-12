@@ -7099,10 +7099,9 @@ function DoubleTap:BodyImpact(receipt, args)
         local body = character:FindFirstChild("BodyEffects")
         local ko, dead = body and body:FindFirstChild("K.O"), body and body:FindFirstChild("Dead")
         if not humanoid or humanoid.Health > 0 and not (ko and ko.Value or dead and dead.Value) then life:Cleanup() return end
-        pipeline.deps.filter(r, pipeline.deps.params)
-        local offset = args[4] - args[3]
-        local ray = offset.Magnitude > .001 and r.ctx.workspace:Raycast(args[3], offset.Unit * (offset.Magnitude + .25), pipeline.deps.params)
-        if ray and ray.Instance:IsDescendantOf(character) then
+        -- Pair() already validated this body claim, including modifier pullbacks.
+        -- Ragdolls can move before ammo acknowledgement; do not recast the old endpoint.
+        if part:IsDescendantOf(character) then
             local ok, err = pcall(function()
                 if r:Value("hit_sounds_enabled") then HitSoundPlayback.play(r) end
                 self:NativeHitSound()
