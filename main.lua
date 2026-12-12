@@ -7061,7 +7061,56 @@ end
 
 function DoubleTap:BeginShot()
     if self.feedbackLife then self.feedbackLife:Cleanup() end
+    if self.impactLife then self.impactLife:Cleanup() end
     self.hitUntil, self.hitPipeline, self.hitTool = nil, nil, nil
+end
+
+function DoubleTap:NativeHitSound()
+    local r = self.runtime
+    if r:Value("hit_sounds_disable") or r.ctx.player:GetAttribute("HitMarkers") == false then return end
+    local gui = r.ctx.player:FindFirstChild("PlayerGui")
+    local indicators = gui and gui:FindFirstChild("Indicators")
+    local crosshair = indicators and indicators:FindFirstChild("Crosshair")
+    local marker = crosshair and crosshair:FindFirstChild("Marker")
+    local sound = marker and marker:FindFirstChild("HitSound")
+    if sound then game:GetService("SoundService"):PlayLocalSound(sound) end
+end
+
+function DoubleTap:BodyImpact(receipt, args)
+    local r, pipeline = self.runtime, receipt.pipeline
+    local part = args[5]
+    if typeof(part) ~= "Instance" or not part:IsA("BasePart") then return end
+    local character = part:FindFirstAncestorOfClass("Model")
+    while character and not character:FindFirstChildOfClass("Humanoid") do
+        character = character:FindFirstAncestorOfClass("Model")
+    end
+    if not character or not r.ctx.players:GetPlayerFromCharacter(character) then return end
+    local life = self.scope:Scope()
+    self.impactLife = life
+    life:Defer(function() if self.impactLife == life then self.impactLife = nil end end)
+    local markers = self.markerSerial or 0
+    -- Give normal server confirmation a short opportunity to arrive first.
+    life:Delay(.1, function()
+        if not r.Alive or r.hitCheck ~= pipeline or receipt.tool.Parent ~= receipt.character
+            or receipt.character ~= r.ctx.player.Character or not part:IsDescendantOf(character)
+            or (self.markerSerial or 0) > markers
+            or (self.markerSerial or 0) - (receipt.markerBase or markers) >= 2 then life:Cleanup() return end
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        local body = character:FindFirstChild("BodyEffects")
+        local ko, dead = body and body:FindFirstChild("K.O"), body and body:FindFirstChild("Dead")
+        if not humanoid or humanoid.Health > 0 and not (ko and ko.Value or dead and dead.Value) then life:Cleanup() return end
+        pipeline.deps.filter(r, pipeline.deps.params)
+        local offset = args[4] - args[3]
+        local ray = offset.Magnitude > .001 and r.ctx.workspace:Raycast(args[3], offset.Unit * (offset.Magnitude + .25), pipeline.deps.params)
+        if ray and ray.Instance:IsDescendantOf(character) then
+            local ok, err = pcall(function()
+                if r:Value("hit_sounds_enabled") then HitSoundPlayback.play(r) end
+                self:NativeHitSound()
+            end)
+            r.Errors["double-tap-impact-sound"] = not ok and tostring(err) or nil
+        end
+        life:Cleanup()
+    end)
 end
 
 function DoubleTap:Feedback(receipt, args)
@@ -7078,6 +7127,7 @@ function DoubleTap:Feedback(receipt, args)
             {paired = true, character = receipt.character, tool = tool, origin = args[3],
                 pellets = {{args = args}}})
         r.Errors["double-tap-feedback"] = not ok and tostring(err) or nil
+        self:BodyImpact(receipt, args)
     end
     life:Connect(tool.Ammo.Changed, changed)
     life:Delay(tool.ShootingCooldown.Value * 2 + .75, function() life:Cleanup() end)
@@ -7086,19 +7136,14 @@ end
 
 function DoubleTap:HitMarker(kind)
     if kind ~= "HitMarker" then return end
+    self.markerSerial = (self.markerSerial or 0) + 1
     self.frameHits = (self.frameHits or 0) + 1
     local r = self.runtime
     if self.frameHits < 2 or not self.hitUntil or r.hitCheck ~= self.hitPipeline
         or self.hitTool.Parent ~= r.ctx.player.Character
         or self.hitPipeline.deps.clock() > self.hitUntil then return end
     self.hitUntil = nil
-    if r:Value("hit_sounds_disable") or r.ctx.player:GetAttribute("HitMarkers") == false then return end
-    local gui = r.ctx.player:FindFirstChild("PlayerGui")
-    local indicators = gui and gui:FindFirstChild("Indicators")
-    local crosshair = indicators and indicators:FindFirstChild("Crosshair")
-    local marker = crosshair and crosshair:FindFirstChild("Marker")
-    local sound = marker and marker:FindFirstChild("HitSound")
-    if sound then game:GetService("SoundService"):PlayLocalSound(sound) end
+    self:NativeHitSound()
 end
 
 function DoubleTap:Emit(receipt, send)
@@ -7137,6 +7182,7 @@ function DoubleTap:After(receipt, send)
         or not self:Due(tool, now) then return false end
     if not r.prefire or not r.prefire:Ready(pipeline, tool, now, true) then return false end
     self.consumed[receipt] = true
+    receipt.markerBase = self.markerSerial or 0
     local reservation = {untilAt = now + cooldown.Value * 2 + .0095}
     self.pairs[tool] = reservation
     if r:CombatValue("targeting_allowko") then
